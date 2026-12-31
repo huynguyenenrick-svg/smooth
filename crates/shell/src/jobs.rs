@@ -2,7 +2,7 @@
 use crate::ask::{self, Audience, Outcome, Who};
 use smooth_core::agents::{Agent, Maker};
 use smooth_core::color::Color;
-use smooth_core::config::{Ai, Config, Tool};
+use smooth_core::config::{Ai, AskAntigravity, Config, Tool};
 use smooth_core::date::{self, Date};
 use smooth_core::feeds::{self, Town, Weather};
 use smooth_core::i18n::tr;
@@ -111,6 +111,8 @@ pub enum Msg {
     Events(u64, Vec<Event>),
     Github(u64, Vec<(Date, u8, u32)>),
     Limits(Vec<Plan>, Found),
+    /// A manual limits refresh has finished.
+    LimitsDone,
     /// One of the programs has answered, or a file with limits was written.
     MoreLimits,
     Release(crate::update::Answer),
@@ -556,6 +558,8 @@ pub struct Found {
     pub t3: Option<usize>,
     /// The same for Orca.
     pub orca: Option<usize>,
+    /// Accounts in local Antigravity snapshot file; `None` when none exists.
+    pub antigravity: Option<usize>,
     /// The Claude app writes its limits down here.
     pub claude: bool,
     /// Accounts in each source of one's own.
@@ -563,8 +567,8 @@ pub struct Found {
     /// GitHub Copilot has been used on this PC, and OpenCode.
     pub copilot: bool,
     pub opencode: bool,
-    /// What came of asking Claude Code and Codex.
-    pub asked: [Outcome; 2],
+    /// What came of asking Claude Code, Codex, and Antigravity.
+    pub asked: [Outcome; 3],
 }
 
 pub fn agents(link: &Link, by: Maker) {
@@ -578,31 +582,83 @@ pub fn agents(link: &Link, by: Maker) {
         link.send(Msg::Agents(by, all, files));
     });
 }
+static LIMITS_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LIMITS_FORCE_PENDING: AtomicBool = AtomicBool::new(false);
+struct LimitsGuard;
+impl Drop for LimitsGuard {
+    fn drop(&mut self) {
+        LIMITS_IN_FLIGHT.store(false, SeqCst);
+    }
+}
+
 /// Tells the limits, and asks the programs themselves if what they left is old and somebody would see the answer.
-pub fn limits(link: &Link, cfg: &Ai, by: Audience) {
+pub fn limits(link: &Link, cfg: &Ai, by: Audience, force: bool) {
+    if LIMITS_IN_FLIGHT.swap(true, SeqCst) {
+        if force {
+            LIMITS_FORCE_PENDING.store(true, SeqCst);
+        }
+        return;
+    }
     let (link, cfg) = (link.clone(), cfg.clone());
     thread("limits", move || {
-        let Some((all, found)) = read_limits(&cfg) else { return };
-        let seen = |id: &str| all.iter().find(|p| p.id == id).map(|p| p.seen);
-        let asks = [(Who::Claude, cfg.claude && cfg.ask_claude, seen("claude")), (Who::Codex, cfg.codex && cfg.ask_codex, seen("codex"))];
-        // Nobody waits for the answers.
-        link.send(Msg::Limits(all, found));
-        let mut new = false;
-        for (who, wanted, seen) in asks {
-            if wanted {
-                new |= ask::ask(who, seen, by);
-            } else {
-                ask::forget(who);
+        let _guard = LimitsGuard;
+        let mut cur_force = force;
+        let mut notified_done = !force;
+        loop {
+            let Some((all, found)) = read_limits(&cfg, cur_force) else {
+                if cur_force {
+                    notified_done = false;
+                }
+                if LIMITS_FORCE_PENDING.swap(false, SeqCst) {
+                    cur_force = true;
+                    continue;
+                }
+                break;
+            };
+            let seen = |id: &str| all.iter().find(|p| p.id == id).map(|p| p.seen);
+            let ag_seen = all.iter().filter(|p| p.maker == "Antigravity" && p.id.starts_with("antigravity:")).map(|p| p.seen).max();
+            let ask_ag = match cfg.ask_antigravity {
+                AskAntigravity::Off => false,
+                AskAntigravity::Manual => cur_force,
+                AskAntigravity::Auto => cur_force || by != Audience::Nobody,
+            };
+            let asks = [
+                (Who::Claude, cfg.claude && cfg.ask_claude, seen("claude"), by, cur_force),
+                (Who::Codex, cfg.codex && cfg.ask_codex, seen("codex"), by, cur_force),
+                (Who::Antigravity, ask_ag, ag_seen, if cur_force && by == Audience::Nobody { Audience::Panel } else { by }, cur_force),
+            ];
+            // Nobody waits for the answers.
+            link.send(Msg::Limits(all, found));
+            let mut new = false;
+            for (who, wanted, seen, audience, forced) in asks {
+                if wanted {
+                    new |= ask::ask(who, seen, audience, forced);
+                } else if !(who == Who::Antigravity && cfg.ask_antigravity == AskAntigravity::Manual) {
+                    ask::forget(who);
+                }
             }
+            if new {
+                if let Some((all, found)) = read_limits(&cfg, false) {
+                    link.send(Msg::Limits(all, found));
+                }
+            }
+            if cur_force {
+                notified_done = false;
+            }
+            if LIMITS_FORCE_PENDING.swap(false, SeqCst) {
+                cur_force = true;
+                continue;
+            }
+            break;
         }
-        if new {
-            link.send(Msg::MoreLimits);
+        if !notified_done {
+            link.send(Msg::LimitsDone);
         }
     });
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name. `None` if somebody signed in meanwhile.
-fn read_limits(cfg: &Ai) -> Option<(Vec<Plan>, Found)> {
-    let app = claude_app_file();
+fn read_limits(cfg: &Ai, force: bool) -> Option<(Vec<Plan>, Found)> {
+    let app = claude_app_file(force || cfg.claude);
     let claude = app.is_some();
     let mut all = vec![];
     if cfg.claude {
@@ -625,6 +681,11 @@ fn read_limits(cfg: &Ai) -> Option<(Vec<Plan>, Found)> {
             all.extend(asked.filter(|_| cfg.ask_codex));
         }
     }
+    let ag_file = antigravity_snapshot_file();
+    let ag_snap = ag_file.as_ref().map(|f| if cfg.antigravity { antigravity_snapshot(f.clone()) } else { vec![] });
+    let ag_cli = if cfg.ask_antigravity != AskAntigravity::Off { ask::known_all(Who::Antigravity).0 } else { vec![] };
+    all.extend(ag_snap.clone().into_iter().flatten());
+    all.extend(ag_cli);
     let files = os::agents::limits(cfg.t3);
     let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|t| usage::t3(t)).collect();
     // It reads all accounts together, so one that stayed behind was removed there.
@@ -635,17 +696,18 @@ fn read_limits(cfg: &Ai) -> Option<(Vec<Plan>, Found)> {
         codex_since,
         t3: files.map(|_| t3.len()),
         orca: orca.as_ref().map(Vec::len),
+        antigravity: ag_snap.as_ref().map(Vec::len),
         claude,
         own: vec![],
         copilot: os::copilot::root().is_some(),
         opencode: os::opencode::database().is_some(),
-        asked: [Who::Claude, Who::Codex].map(|w| ask::known(w).1),
+        asked: [Who::Claude, Who::Codex, Who::Antigravity].map(|w| ask::known(w).1),
     };
     all.extend(t3);
     all.extend(orca.into_iter().flatten());
     for s in &cfg.sources {
         let own = match s.starts_with("https://") {
-            true => usage::own(&fetched(s), s, os::util::now()),
+            true => usage::own(&fetched(s, force), s, os::util::now()),
             false => os::util::read(s).map(|t| usage::own(&t, s, age(s.as_ref()).unwrap_or(0))).unwrap_or_default(),
         };
         found.own.push(own.len());
@@ -674,17 +736,17 @@ struct Page {
     /// When it came. `None` while somebody is still waiting for it.
     at: Option<Instant>,
 }
-/// A page, asked for at most every five minutes.
-fn fetched(url: &str) -> String {
+/// A page, asked for at most every five minutes (unless `force` is true).
+fn fetched(url: &str, force: bool) -> String {
     static KEPT: Mutex<Vec<Page>> = Mutex::new(vec![]);
-    kept(&KEPT, url, || os::web::get(url).unwrap_or_default())
+    kept(&KEPT, url, force, || os::web::get(url).unwrap_or_default())
 }
 /// Nobody waits for a page that somebody else is fetching: a server may take very long, and the other limits have nothing to do with it.
-fn kept(pages: &Mutex<Vec<Page>>, url: &str, get: impl FnOnce() -> String) -> String {
+fn kept(pages: &Mutex<Vec<Page>>, url: &str, force: bool, get: impl FnOnce() -> String) -> String {
     {
         let mut pages = pages.lock().unwrap();
         match pages.iter_mut().find(|p| p.url == url) {
-            Some(p) if p.at.is_none_or(|t| t.elapsed().as_secs() < 290) => return p.text.clone(),
+            Some(p) if p.at.is_none() || (!force && p.at.is_some_and(|t| t.elapsed().as_secs() < 290)) => return p.text.clone(),
             Some(p) => p.at = None,
             None => pages.push(Page { url: url.into(), text: String::new(), at: None }),
         }
@@ -696,6 +758,28 @@ fn kept(pages: &Mutex<Vec<Page>>, url: &str, get: impl FnOnce() -> String) -> St
     text
 }
 type Dated = (std::time::SystemTime, PathBuf);
+/// Path to a local Antigravity quota snapshot (Agy Powertools or user-saved `smooth-limits.json`).
+pub fn antigravity_snapshot_path() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    let candidates = [home.join(r".gemini\antigravity\plugin_data\agy-powertools\quota-snapshots.json"), home.join(r".gemini\antigravity\smooth-limits.json")];
+    candidates.into_iter().filter(|p| p.is_file()).max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+}
+fn antigravity_snapshot_file() -> Option<Dated> {
+    let f = antigravity_snapshot_path()?;
+    Some((f.metadata().ok()?.modified().ok()?, f))
+}
+fn antigravity_snapshot(f: Dated) -> Vec<Plan> {
+    static KEPT: Mutex<Option<(Dated, Vec<Plan>)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap();
+    match &*kept {
+        Some((of, plans)) if *of == f => plans.clone(),
+        _ => {
+            let seen = age(&f.1).unwrap_or(0);
+            let plans = os::util::read(&f.1).map(|t| usage::antigravity_snapshot(&t, seen)).unwrap_or_default();
+            kept.insert((f, plans)).1.clone()
+        }
+    }
+}
 fn orca_file() -> Option<Dated> {
     let f = PathBuf::from(std::env::var_os("APPDATA")?).join(r"orca\orca-usage-readings.json");
     Some((f.metadata().ok()?.modified().ok()?, f))
@@ -713,9 +797,19 @@ fn orca(f: Dated) -> Vec<Plan> {
     }
 }
 /// In the folder of the Claude app: there is one for each edition of it, including MSIX packages.
-fn claude_app_file() -> Option<Dated> {
-    let dir = |v: &str| std::env::var_os(v).map(PathBuf::from);
-    claude_app_file_in(dir("LOCALAPPDATA").as_deref(), dir("APPDATA").as_deref())
+/// Cached for 15 minutes so we do not enumerate hundreds of UWP package directories every minute.
+fn claude_app_file(scan: bool) -> Option<Dated> {
+    static KEPT: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap();
+    let stale = kept.as_ref().is_none_or(|(at, _)| scan && at.elapsed().as_secs() >= 900);
+    if stale {
+        let dir = |v: &str| std::env::var_os(v).map(PathBuf::from);
+        let found = claude_app_file_in(dir("LOCALAPPDATA").as_deref(), dir("APPDATA").as_deref()).map(|(_, p)| p);
+        *kept = Some((Instant::now(), found));
+    }
+    let path = kept.as_ref()?.1.clone()?;
+    let modified = path.metadata().ok()?.modified().ok()?;
+    Some((modified, path))
 }
 fn claude_app_file_in(local: Option<&Path>, roaming: Option<&Path>) -> Option<Dated> {
     const NAME: &str = "plan-usage-history.json";
@@ -783,12 +877,28 @@ static LOOK: AtomicU64 = AtomicU64::new(0);
 const SMALL: f32 = 480.0;
 /// `screens`: all with a bar, the main one first, as id, x, y, width, height. `blur`: whether the glass needs pictures too.
 pub fn wallpaper(link: &Link, screens: Vec<(isize, i32, i32, i32, i32)>, blur: bool) {
+    type Stamp = Vec<(isize, i32, i32, String, Option<std::time::SystemTime>, bool)>;
+    static LAST: Mutex<Option<Stamp>> = Mutex::new(None);
     let link = link.clone();
     let turn = LOOK.fetch_add(1, SeqCst) + 1;
     thread("wallpaper", move || {
-        let (mut small, mut accent, mut blurred) = (vec![], None, vec![]);
-        for (id, x, y, w, h) in screens {
+        let mut stamp = Vec::with_capacity(screens.len());
+        let mut pics = Vec::with_capacity(screens.len());
+        for &(id, x, y, w, h) in &screens {
             let now = os::wallpaper::current(x + w / 2, y + h / 2);
+            let (tag, mtime) = match &now {
+                os::wallpaper::Picture::File(f) => (f.clone(), Path::new(f).metadata().and_then(|m| m.modified()).ok()),
+                os::wallpaper::Picture::Colour(r, g, b) => (format!("rgb:{r},{g},{b}"), None),
+            };
+            stamp.push((id, w, h, tag, mtime, blur));
+            pics.push((id, w, h, now));
+        }
+        // Skip expensive decoding and CPU box-blur when the desktop picture has not actually changed.
+        if LAST.lock().unwrap().as_ref() == Some(&stamp) {
+            return;
+        }
+        let (mut small, mut accent, mut blurred) = (vec![], None, vec![]);
+        for (id, w, h, now) in pics {
             let k = SMALL / w.max(h).max(1) as f32;
             let p = os::wallpaper::pixels(&now, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
             if small.is_empty() {
@@ -803,6 +913,7 @@ pub fn wallpaper(link: &Link, screens: Vec<(isize, i32, i32, i32, i32)>, blur: b
         }
         // Drop the result if a newer check has started.
         if LOOK.load(SeqCst) == turn {
+            *LAST.lock().unwrap() = Some(stamp);
             link.send(Msg::Wallpaper(small, accent, blurred));
         }
     });
@@ -889,19 +1000,21 @@ mod tests {
     #[test]
     fn a_slow_server_holds_up_nobody_else() {
         let pages = Mutex::new(vec![]);
-        kept(&pages, "slow", || {
+        kept(&pages, "slow", false, || {
             // While this one is still on its way.
-            assert_eq!(kept(&pages, "quick", || "b".into()), "b");
-            assert_eq!(kept(&pages, "slow", || unreachable!("asked for twice")), "");
+            assert_eq!(kept(&pages, "quick", false, || "b".into()), "b");
+            assert_eq!(kept(&pages, "slow", false, || unreachable!("asked for twice")), "");
             "a".into()
         });
         for (url, text) in [("slow", "a"), ("quick", "b")] {
-            assert_eq!(kept(&pages, url, || unreachable!("asked for again too soon")), text);
+            assert_eq!(kept(&pages, url, false, || unreachable!("asked for again too soon")), text);
         }
+        // Force bypasses the cache even while fresh.
+        assert_eq!(kept(&pages, "quick", true, || "b2".into()), "b2");
         // Once it is old it is fetched again, and until then the last answer counts.
         pages.lock().unwrap()[0].at = Instant::now().checked_sub(std::time::Duration::from_secs(300));
-        let text = kept(&pages, "slow", || {
-            assert_eq!(kept(&pages, "slow", || unreachable!("asked for twice")), "a");
+        let text = kept(&pages, "slow", false, || {
+            assert_eq!(kept(&pages, "slow", false, || unreachable!("asked for twice")), "a");
             "c".into()
         });
         assert_eq!(text, "c");

@@ -520,6 +520,13 @@ impl App {
                 self.dirty |= topic::NET;
             }
             Act::RefreshWifi => self.after(Tick::Rescan, 0),
+            Act::RefreshLimits => {
+                if !self.st.limits_busy {
+                    self.st.limits_busy = true;
+                    self.dirty |= topic::LIMITS;
+                    jobs::limits(&self.link, &self.st.cfg.ai, crate::ask::Audience::Panel, true);
+                }
+            }
             Act::Airplane(on) => {
                 self.st.net.airplane = Some(on);
                 if on {

@@ -59,8 +59,10 @@ impl PartialEq for Track {
 pub enum Cmd {
     /// Sessions came or went; look again.
     Sessions,
-    /// Something about the current one changed.
+    /// Something about the current one changed (playback state/controls).
     Changed,
+    /// Only the playback position/timeline ticked.
+    Timeline,
     /// Title or cover changed.
     Song,
     Toggle,
@@ -161,10 +163,14 @@ struct News {
     sessions: bool,
     players: bool,
     song: bool,
+    changed: bool,
+    timeline: bool,
 }
 /// Players announce every change several times over, and Windows does it on threads of its own that are still busy with the session
 /// when the first word arrives. So let it finish before asking the same session about it.
 const SETTLE: Duration = Duration::from_millis(40);
+/// Minimum interval between timeline-only SMTC queries while playback is unchanged.
+const TIMELINE_THROTTLE: Duration = Duration::from_secs(10);
 
 /// All the news of a moment, up to the first thing the user wants, which does not wait.
 fn gather(first: Cmd, rx: &Receiver<Cmd>) -> (News, Option<Cmd>) {
@@ -174,7 +180,8 @@ fn gather(first: Cmd, rx: &Receiver<Cmd>) -> (News, Option<Cmd>) {
             Cmd::Sessions => news.sessions = true,
             Cmd::Players => news.players = true,
             Cmd::Song => news.song = true,
-            Cmd::Changed => {}
+            Cmd::Changed => news.changed = true,
+            Cmd::Timeline => news.timeline = true,
             wish => return (news, Some(wish)),
         }
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -252,7 +259,7 @@ impl Watch {
                 Ok(())
             }
         };
-        let (a, b, c) = (send(Cmd::Song), send(Cmd::Changed), send(Cmd::Changed));
+        let (a, b, c) = (send(Cmd::Song), send(Cmd::Changed), send(Cmd::Timeline));
         let tokens = [
             session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| a()))?,
             session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| b()))?,
@@ -329,6 +336,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         // Has a missing cover been asked for a second time?
         let mut again = false;
         let mut last: Option<Track> = None;
+        let mut last_read: Option<Instant> = None;
         let (mut news, mut wish) = (News { sessions: true, ..Default::default() }, None);
         let mut transports = Vec::new();
         let mut players = Vec::new();
@@ -418,7 +426,16 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             } else {
                 song = Default::default();
             }
+            let only_timeline = news.timeline && !news.sessions && !news.players && !news.song && !news.changed && wish.is_none();
+            if only_timeline && last_read.is_some_and(|t| t.elapsed() < TIMELINE_THROTTLE) {
+                (news, wish) = match rx.recv() {
+                    Ok(c) => gather(c, &rx),
+                    Err(_) => break,
+                };
+                continue;
+            }
             let now = watch.as_ref().and_then(|w| read(&w.session, &song, &all).ok()).filter(|t| !t.title.is_empty());
+            last_read = Some(Instant::now());
             if now != last {
                 last = now.clone();
                 post(now);
@@ -460,8 +477,8 @@ mod tests {
     #[test]
     fn news_come_together_and_wishes_at_once() {
         let (tx, rx) = channel();
-        [Cmd::Players, Cmd::Changed, Cmd::Song, Cmd::Changed].iter().for_each(|c| tx.send(*c).unwrap());
-        assert_eq!(gather(Cmd::Changed, &rx), (News { players: true, song: true, sessions: false }, None));
+        [Cmd::Players, Cmd::Changed, Cmd::Song, Cmd::Timeline].iter().for_each(|c| tx.send(*c).unwrap());
+        assert_eq!(gather(Cmd::Changed, &rx), (News { players: true, song: true, sessions: false, changed: true, timeline: true }, None));
         [Cmd::Toggle, Cmd::Changed].iter().for_each(|c| tx.send(*c).unwrap());
         assert_eq!(gather(Cmd::Sessions, &rx), (News { sessions: true, ..Default::default() }, Some(Cmd::Toggle)));
         assert_eq!(rx.try_recv(), Ok(Cmd::Changed), "what came later is still there");

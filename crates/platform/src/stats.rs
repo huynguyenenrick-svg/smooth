@@ -52,11 +52,12 @@ pub struct Stats {
     /// The one that stands for all comes first.
     pub gpus: Vec<Gpu>,
 }
-/// What is wanted besides the load of the processor, the memory and the traffic.
+/// What is wanted besides the load of the processor and the memory.
 #[derive(Clone, Debug, Default)]
 pub struct Ask {
     pub disks: bool,
     pub disk_activity: bool,
+    pub network: bool,
     /// Which network adapter; empty for the one that leads to the internet.
     pub adapter: String,
     pub gpu: bool,
@@ -74,6 +75,10 @@ pub struct Sampler {
     net_at: Option<Instant>,
     /// Idle time and clock of each drive, by its number.
     drives: HashMap<u32, (i64, i64)>,
+    /// Cached mapping from volume letter to physical drive number, invalidated when logical drive mask changes.
+    drive_map: (u32, HashMap<char, u32>),
+    /// Cached disk free-space list so idle monitoring does not query volumes every 2 seconds.
+    disks_cache: Option<(Instant, Vec<Disk>)>,
     /// How long each process worked, and its path, for `top()`.
     per_process: HashMap<Instance, (u64, String)>,
     answer: Vec<u64>,
@@ -132,11 +137,30 @@ impl Sampler {
         unsafe {
             let _ = GlobalMemoryStatusEx(&mut m);
         }
-        let (traffic, adapter) = traffic(&ask.adapter);
         let now = Instant::now();
-        let secs = self.net_at.replace(now).map_or(0.0, |at| (now - at).as_secs_f64());
-        let (down, up) = self.net.speed(traffic, secs);
-        let mut list = if ask.disks { disks() } else { vec![] };
+        let (down, up, adapter) = if ask.network {
+            let (traffic, adapter) = traffic(&ask.adapter);
+            let secs = self.net_at.replace(now).map_or(0.0, |at| (now - at).as_secs_f64());
+            let (down, up) = self.net.speed(traffic, secs);
+            (down, up, adapter)
+        } else {
+            self.net_at = None;
+            (0.0, 0.0, String::new())
+        };
+        let mut list = if ask.disks {
+            let fresh_interval = if ask.disk_activity || ask.top.is_some() { 2 } else { 10 };
+            let stale = self.disks_cache.as_ref().is_none_or(|(at, _)| at.elapsed().as_secs() >= fresh_interval);
+            if stale {
+                let d = disks();
+                self.disks_cache = Some((now, d.clone()));
+                d
+            } else {
+                self.disks_cache.as_ref().map(|(_, d)| d.clone()).unwrap_or_default()
+            }
+        } else {
+            self.disks_cache = None;
+            vec![]
+        };
         if ask.disk_activity && !list.is_empty() {
             self.activity(&mut list);
         } else {
@@ -155,14 +179,27 @@ impl Sampler {
     pub fn rest(&mut self) {
         self.cards.rest();
         self.utility = None;
+        self.disks_cache = None;
+        self.net_at = None;
         self.clear_top();
     }
 
     /// Partitions of one drive share its activity, as in Task Manager.
     fn activity(&mut self, disks: &mut [Disk]) {
+        let mask = unsafe { GetLogicalDrives() };
+        if self.drive_map.0 != mask {
+            self.drive_map = (mask, HashMap::new());
+        }
         let mut seen = std::collections::HashMap::new();
         for d in disks {
-            let Some(n) = drive(d.letter) else { continue };
+            let n = if let Some(&cached) = self.drive_map.1.get(&d.letter) {
+                cached
+            } else if let Some(n) = drive(d.letter) {
+                self.drive_map.1.insert(d.letter, n);
+                n
+            } else {
+                continue;
+            };
             let Some(now) = seen.get(&n).copied().or_else(|| drive_times(n)) else { continue };
             seen.insert(n, now);
             d.busy = self.drives.get(&n).map_or(0.0, |was| busy(*was, now));

@@ -431,10 +431,18 @@ fn plans_height(st: &State) -> f32 {
 fn limits(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let gear = rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0);
-    let what = if st.cfg.ai.count == Count::Left { tr("what is left") } else { tr("what is used") };
+    let refresh = rect(gear.x - 32.0, a.y - 3.0, 30.0, 30.0);
+    let what = if st.limits_busy {
+        "Checking…"
+    } else if st.cfg.ai.count == Count::Left {
+        tr("what is left")
+    } else {
+        tr("what is used")
+    };
     let w = ui.p.measure(tr("AI limits"), 15.0, 600) + 9.0;
-    ui.text(what, rect(a.x + w, a.y + 1.0, a.w - w - 30.0, 24.0), 12.5, 400, ui.c.faint);
+    ui.text(what, rect(a.x + w, a.y + 1.0, (a.w - w - 64.0).max(0.0), 24.0), 12.5, 400, ui.c.faint);
     title(ui, &mut a, tr("AI limits"), "");
+    ui.icon_button(refresh, g::REFRESH, tr("Refresh"), if st.limits_busy { Act::None } else { Act::RefreshLimits });
     ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
     a.cut_top(4.0);
     if plans(st).next().is_none() {

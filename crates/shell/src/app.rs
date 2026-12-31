@@ -932,11 +932,12 @@ impl App {
                     Some(What::Widget(i)) => Some(*i),
                     _ => None,
                 };
-                let (disk, gpu) = (self.shows(|i| i == Island::Disk), self.shows(|i| i == Island::Gpu));
-                let (disks, card) = (widget == Some(Island::Disk), widget == Some(Island::Gpu));
+                let (disk, gpu, net) = (self.shows(|i| i == Island::Disk), self.shows(|i| i == Island::Gpu), self.shows(|i| i == Island::Network));
+                let (disks, card, network) = (widget == Some(Island::Disk), widget == Some(Island::Gpu), widget == Some(Island::Network));
                 let ask = stats::Ask {
                     disks: disks || disk,
                     disk_activity: disks || disk && self.st.cfg.bar.disk == DiskShows::Activity,
+                    network: network || net,
                     adapter: self.st.cfg.bar.adapter.clone(),
                     gpu: card || gpu,
                     card: self.st.cfg.bar.card.clone(),
@@ -1107,10 +1108,11 @@ impl App {
             Tick::Limits => {
                 let by = match self.panel() {
                     Some(What::Widget(Island::Ai) | What::Settings(Page::Ai)) => Audience::Panel,
+                    _ if self.game => Audience::Nobody,
                     _ if self.shows(|i| i == Island::Ai) => Audience::Bar,
                     _ => Audience::Nobody,
                 };
-                jobs::limits(&self.link, &self.st.cfg.ai, by);
+                jobs::limits(&self.link, &self.st.cfg.ai, by, false);
                 self.after(Tick::Limits, if self.st.cfg.bar.zone(Island::Ai).is_some() { 60_000 } else { 600_000 });
             }
             Tick::Agents => {
@@ -1887,6 +1889,11 @@ impl App {
                 }
                 self.limits();
             }
+            Msg::LimitsDone => {
+                if std::mem::take(&mut st.limits_busy) {
+                    self.dirty |= topic::LIMITS;
+                }
+            }
             // Not at once, as many write in pieces.
             Msg::MoreLimits => self.after(Tick::Limits, 1000),
             Msg::Release(a) => self.newest(a),
@@ -2307,12 +2314,11 @@ impl App {
             jobs::apps(&self.link, search.folders && search.apps_as == AppsAs::List);
         }
     }
-    /// Look at the apps again in `ms`, and twice more: Windows takes some seconds to put a new shortcut into its own
-    /// list, or to drop one, and does not say when it has.
+    /// Look at the apps again in `ms`, and once more after Windows has settled its list.
     fn apps_changed(&mut self, ms: u64) {
         self.apps_at = None;
-        self.apps_again = vec![10_000, 4000];
-        self.later(Tick::Apps, ms);
+        self.apps_again = vec![10_000];
+        self.later(Tick::Apps, ms.max(2500));
     }
     fn refresh_search(&mut self) {
         if self.panel() != Some(&What::Start) {
@@ -3621,11 +3627,19 @@ impl App {
     }
 
     fn watch_sources(&mut self) {
-        let files: Vec<&String> = self.st.cfg.ai.sources.iter().filter(|s| !s.starts_with("https://")).collect();
-        self.sources.retain(|w| files.contains(&&w.0));
+        let mut files: Vec<String> = self.st.cfg.ai.sources.iter().filter(|s| !s.starts_with("https://")).cloned().collect();
+        if self.st.cfg.ai.antigravity {
+            if let Some(p) = jobs::antigravity_snapshot_path() {
+                let s = p.to_string_lossy().into_owned();
+                if !files.contains(&s) {
+                    files.push(s);
+                }
+            }
+        }
+        self.sources.retain(|w| files.contains(&w.0));
         for f in files {
-            if !self.sources.iter().any(|w| w.0 == *f) {
-                self.sources.push((f.clone(), jobs::watch_source(&self.link, f)));
+            if !self.sources.iter().any(|w| w.0 == f) {
+                self.sources.push((f.clone(), jobs::watch_source(&self.link, &f)));
             }
         }
     }

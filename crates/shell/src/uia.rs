@@ -109,8 +109,19 @@ pub fn decode(id: usize) -> Option<(Slot, Place)> {
     Some((slot, place))
 }
 
-/// Copy what is shown now.
+/// Copy what is shown now. When no accessibility client is listening, keep only the registered
+/// window handles so we avoid rebuilding the entire widget tree on every periodic repaint.
 pub fn publish(a: &App) {
+    if !listening() {
+        let mut snaps = SNAPS.take();
+        let live: std::collections::HashSet<isize> = a.screens.iter().map(|s| s.input).collect();
+        snaps.retain(|k, _| live.contains(k));
+        for h in live {
+            snaps.entry(h).or_default();
+        }
+        SNAPS.set(snaps);
+        return;
+    }
     let all = a.screens.iter().map(|s| {
         let mut out = Snap { origin: (s.m.x, s.m.y), ..Default::default() };
         let slots = [Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Note].into_iter().chain(s.bar.iter().map(|b| Slot::Bar(b.0)));

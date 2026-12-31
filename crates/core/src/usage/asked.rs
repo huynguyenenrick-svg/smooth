@@ -9,10 +9,28 @@ const MONTH: i64 = 30 * DAY;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Report {
     Limits(Plan),
+    /// Multiple plans returned by a single command (e.g. Antigravity quota groups).
+    Plans(Vec<Plan>),
     /// An answer, but with no limits: not signed in with a plan, or too old to give them in this form.
     Nothing,
     /// The question was taken for a conversation, which counts towards the limits. Never ask again.
     Spent,
+}
+
+/// The answer of `agy usage --json`, possibly preceded by non-JSON log lines.
+pub fn antigravity_report(text: &str, seen: i64) -> Report {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Report::Nothing;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok().or_else(|| trimmed.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok()));
+    let Some(v) = parsed else { return Report::Nothing };
+    let plans = super::saved::antigravity_plans(&v, seen);
+    if plans.is_empty() {
+        Report::Nothing
+    } else {
+        Report::Plans(plans)
+    }
 }
 fn report(id: &str, name: &str, windows: Vec<Window>, seen: i64) -> Report {
     match windows.is_empty() {

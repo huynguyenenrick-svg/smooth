@@ -7,17 +7,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// They take one or two seconds.
+/// They take one or two seconds; `agy` cold-start can take ~15 seconds.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// Seconds between two questions, and the age at which numbers are worth a new one, while somebody looks at all of them.
 const AGAIN: i64 = 600;
 /// The same while they are only on the bar.
 const WATCH: i64 = 1800;
+/// Retry interval after a transient timeout/failure.
+const RETRY_WAIT: i64 = 30;
+/// How long a discovered executable path stays cached before re-scanning folders.
+const EXE_CACHE_SECS: u64 = 600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
     Claude,
     Codex,
+    Antigravity,
 }
 /// How the last question went.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,30 +54,58 @@ struct Memory {
     /// When it was last asked, however that went.
     at: Option<i64>,
     outcome: Outcome,
-    plan: Option<Plan>,
+    plans: Vec<Plan>,
+    in_flight: bool,
 }
-static MEMORY: [Mutex<Memory>; 2] = [const { Mutex::new(Memory::NEW) }; 2];
+static MEMORY: [Mutex<Memory>; 3] = [const { Mutex::new(Memory::NEW) }; 3];
+
+struct Flight(Who);
+impl Drop for Flight {
+    fn drop(&mut self) {
+        MEMORY[self.0 as usize].lock().unwrap().in_flight = false;
+    }
+}
 
 impl Memory {
-    const NEW: Memory = Memory { at: None, outcome: Outcome::None, plan: None };
+    const NEW: Memory = Memory { at: None, outcome: Outcome::None, plans: Vec::new(), in_flight: false };
+    fn reset_passed(&self, now: i64) -> bool {
+        self.plans.iter().any(|p| p.windows.iter().any(|w| w.resets_at > 0 && now >= w.resets_at))
+    }
     /// Whether to ask now. `seen`: how old the newest numbers are, whoever they come from.
-    fn due(&self, now: i64, seen: Option<i64>, by: Audience) -> bool {
+    fn due(&self, now: i64, seen: Option<i64>, by: Audience, force: bool) -> bool {
+        if self.in_flight || self.outcome == Outcome::Spent {
+            return false;
+        }
+        if force {
+            return true;
+        }
+        let recently_asked = |secs: i64| self.at.is_some_and(|t| (0..secs).contains(&(now - t)));
+        if self.outcome == Outcome::Silent {
+            return !matches!(by, Audience::Nobody) && !recently_asked(RETRY_WAIT);
+        }
+        if self.outcome == Outcome::Limits && self.reset_passed(now) && !recently_asked(RETRY_WAIT) {
+            return !matches!(by, Audience::Nobody);
+        }
         let within = |time: i64| [self.at, seen].into_iter().flatten().any(|t| (0..time).contains(&(now - t)));
-        self.outcome != Outcome::Spent
-            && match by {
-                Audience::Nobody => false,
-                Audience::Bar => !within(WATCH),
-                Audience::Panel => !within(AGAIN),
-            }
+        match by {
+            Audience::Nobody => false,
+            Audience::Bar => !within(WATCH),
+            Audience::Panel => !within(AGAIN),
+        }
     }
     fn heard(&mut self, answer: Result<Report, Outcome>) {
         self.outcome = match answer {
             Ok(Report::Limits(p)) => {
-                self.plan = Some(p);
+                self.plans = vec![p];
+                Outcome::Limits
+            }
+            Ok(Report::Plans(plans)) => {
+                self.plans = plans;
                 Outcome::Limits
             }
             Ok(Report::Nothing) => Outcome::Nothing,
             Ok(Report::Spent) => Outcome::Spent,
+            // Preserve the last good plans across transient failures.
             Err(o) => o,
         };
     }
@@ -81,32 +114,61 @@ impl Memory {
 /// What is known from asking so far.
 pub fn known(who: Who) -> (Option<Plan>, Outcome) {
     let m = MEMORY[who as usize].lock().unwrap();
-    (m.plan.clone(), m.outcome)
+    (m.plans.first().cloned(), m.outcome)
+}
+/// All plans cached from asking `who` (used for multi-group providers like Antigravity).
+pub fn known_all(who: Who) -> (Vec<Plan>, Outcome) {
+    let m = MEMORY[who as usize].lock().unwrap();
+    (m.plans.clone(), m.outcome)
 }
 /// It was switched off, or somebody else has signed in: the next question is the first again. Unless questions cost something.
 pub fn forget(who: Who) {
     let mut m = MEMORY[who as usize].lock().unwrap();
     if m.outcome != Outcome::Spent {
+        let in_flight = m.in_flight;
         *m = Memory::NEW;
+        m.in_flight = in_flight;
     }
 }
-/// Ask if it is time to, which takes a moment. `true` if there is something new to tell.
-pub fn ask(who: Who, seen: Option<i64>, by: Audience) -> bool {
+/// Ask if it is time to (or immediately when `force` is true), which takes a moment. `true` if there is something new to tell.
+pub fn ask(who: Who, seen: Option<i64>, by: Audience, force: bool) -> bool {
     {
         let mut m = MEMORY[who as usize].lock().unwrap();
         let now = util::now();
-        if !m.due(now, seen, by) {
+        if !m.due(now, seen, by, force) {
             return false;
         }
         // Nobody else asks while this one waits for the answer.
         m.at = Some(now);
+        m.in_flight = true;
     }
+    let _guard = Flight(who);
     let answer = match who {
-        Who::Claude => find_claude().and_then(|exe| claude(&exe, &util::data_dir(), PATIENCE)),
-        Who::Codex => find_codex().ok_or(Outcome::Missing).and_then(|exe| codex(&exe, &util::data_dir(), PATIENCE)),
+        Who::Claude => cached_find(Who::Claude, find_claude).and_then(|exe| claude(&exe, &util::data_dir(), PATIENCE)),
+        Who::Codex => cached_find(Who::Codex, || find_codex().ok_or(Outcome::Missing)).and_then(|exe| codex(&exe, &util::data_dir(), PATIENCE)),
+        Who::Antigravity => cached_find(Who::Antigravity, || find_antigravity().ok_or(Outcome::Missing)).and_then(|exe| antigravity(&exe, &util::data_dir(), PATIENCE)),
     };
     MEMORY[who as usize].lock().unwrap().heard(answer);
     true
+}
+
+fn cached_find(who: Who, find: impl FnOnce() -> Result<PathBuf, Outcome>) -> Result<PathBuf, Outcome> {
+    use std::time::Instant;
+    type ExeCache = Mutex<Option<(Instant, Result<PathBuf, Outcome>)>>;
+    static CACHE: [ExeCache; 3] = [const { Mutex::new(None) }; 3];
+    if let Some((at, res)) = CACHE[who as usize].lock().unwrap().as_ref() {
+        let fresh = at.elapsed().as_secs() < EXE_CACHE_SECS;
+        let still_there = match res {
+            Ok(p) => p.is_file(),
+            Err(_) => true,
+        };
+        if fresh && still_there {
+            return res.clone();
+        }
+    }
+    let res = find();
+    *CACHE[who as usize].lock().unwrap() = Some((Instant::now(), res.clone()));
+    res
 }
 
 /// Claude Code answers `/usage` by itself, and that costs nothing. Anything else in its place would be a question to the model, so these go to
@@ -146,6 +208,19 @@ fn codex(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
         }
     });
     done.ok().and(answer).ok_or(Outcome::Silent)
+}
+/// Antigravity CLI prints quota groups as JSON when invoked with `usage --json`.
+fn antigravity(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
+    let mut all = String::new();
+    let done = talk(exe, &["usage", "--json"], dir, time, None, |line| {
+        all += line;
+        all.push('\n');
+        Next::Listen
+    });
+    match (usage::antigravity_report(&all, util::now()), done) {
+        (Report::Nothing, Err(_) | Ok(false)) => Err(Outcome::Silent),
+        (r, _) => Ok(r),
+    }
 }
 
 /// The newest Claude Code on this computer.
@@ -216,6 +291,19 @@ fn find_codex() -> Option<PathBuf> {
     }
     all.into_iter().filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).max().map(|x| x.1)
 }
+fn find_antigravity() -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.extend(var("LOCALAPPDATA").map(|l| l.join(r"agy\bin")));
+    dirs.extend(commands());
+    dirs.extend(var("LOCALAPPDATA").map(|l| l.join(r"Programs\Antigravity\bin")));
+    dirs.extend(var("USERPROFILE").map(|h| h.join(r".gemini\antigravity\bin")));
+    for name in ["agy.exe", "agy.cmd"] {
+        if let Some(found) = dirs.iter().map(|d| d.join(name)).find(|p| p.is_file()) {
+            return Some(found);
+        }
+    }
+    None
+}
 fn below(dir: PathBuf, deep: u32, found: &mut Vec<PathBuf>) {
     for p in list(dir) {
         if p.is_dir() {
@@ -236,17 +324,52 @@ mod tests {
 
     #[test]
     fn asks_only_when_it_is_worth_it() {
-        let due = |at, outcome, seen, by| Memory { at, outcome, plan: None }.due(5000, seen, by);
+        let due = |at, outcome, seen, by| Memory { at, outcome, plans: Vec::new(), in_flight: false }.due(5000, seen, by, false);
         assert!(due(None, Outcome::None, None, Audience::Bar) && due(None, Outcome::None, Some(4000), Audience::Panel));
         assert!(!due(None, Outcome::None, None, Audience::Nobody), "nobody sees it");
         assert!(!due(None, Outcome::None, Some(4500), Audience::Panel), "somebody else has just told");
-        // A failure waits as long as an answer does.
-        for o in [Outcome::Limits, Outcome::Missing, Outcome::Silent, Outcome::Nothing] {
+        // A failure waits as long as an answer does (except transient Silent, which retries after RETRY_WAIT).
+        for o in [Outcome::Limits, Outcome::Missing, Outcome::Nothing] {
             assert!(!due(Some(4500), o, None, Audience::Panel) && due(Some(4400), o, None, Audience::Panel), "{o:?}");
         }
+        assert!(!due(Some(4980), Outcome::Silent, None, Audience::Panel) && due(Some(4960), Outcome::Silent, None, Audience::Panel));
         assert!(due(Some(3200), Outcome::Limits, None, Audience::Bar) && !due(Some(3201), Outcome::Limits, None, Audience::Bar), "every half hour on the bar");
         assert!(due(Some(9000), Outcome::Limits, Some(9000), Audience::Panel), "the clock was set back");
         assert!(!due(Some(0), Outcome::Spent, None, Audience::Panel), "never again");
+        // Force bypasses cooldown, but never in_flight or Spent.
+        let busy = Memory { at: Some(4999), outcome: Outcome::Limits, plans: Vec::new(), in_flight: true };
+        assert!(!busy.due(5000, None, Audience::Panel, true));
+        let fresh = Memory { at: Some(4999), outcome: Outcome::Limits, plans: Vec::new(), in_flight: false };
+        assert!(fresh.due(5000, None, Audience::Panel, true));
+        // Passed reset triggers immediate refresh (but resets_at == 0 does NOT).
+        let w_zero = usage::Window { used: 0.0, resets_at: 0, length: 18000, ..Default::default() };
+        let no_reset = Memory { at: Some(4900), outcome: Outcome::Limits, plans: vec![Plan { windows: vec![w_zero], ..Default::default() }], in_flight: false };
+        assert!(!no_reset.due(5000, None, Audience::Panel, false));
+        let w_passed = usage::Window { used: 50.0, resets_at: 4990, length: 18000, ..Default::default() };
+        let passed = Memory { at: Some(4900), outcome: Outcome::Limits, plans: vec![Plan { windows: vec![w_passed], ..Default::default() }], in_flight: false };
+        assert!(passed.due(5000, None, Audience::Panel, false));
+    }
+    #[test]
+    fn preserves_cached_plans_on_transient_failure() {
+        let mut m = Memory::NEW;
+        let p = Plan { id: "antigravity:gemini-models".into(), maker: "Antigravity".into(), ..Default::default() };
+        m.heard(Ok(Report::Plans(vec![p.clone()])));
+        assert_eq!((m.outcome, m.plans.len()), (Outcome::Limits, 1));
+        m.heard(Err(Outcome::Silent));
+        assert_eq!((m.outcome, m.plans.as_slice()), (Outcome::Silent, std::slice::from_ref(&p)));
+    }
+    #[test]
+    fn talks_with_antigravity_cli() {
+        let json =
+            r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-31T10:00:00Z"}]}]}}}"#;
+        let (exe, dir) = fake("agy", &format!("echo {json}"));
+        let Ok(Report::Plans(plans)) = antigravity(&exe, &dir, LONG) else { panic!("no antigravity plans") };
+        assert_eq!(plans.len(), 1);
+        assert_eq!((plans[0].id.as_str(), plans[0].windows[0].used), ("antigravity:gemini-models", 25.0));
+        let _ = std::fs::remove_dir_all(dir);
+        let (exe, dir) = fake("agy-empty", "echo {}");
+        assert_eq!(antigravity(&exe, &dir, LONG), Ok(Report::Nothing));
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
     fn takes_the_newest_program_that_knows_the_question() {
@@ -273,7 +396,7 @@ mod tests {
             let (exe, dir) = fake(name, &format!("echo %*>>\"%~dp0asked.txt\"\r\necho {says}"));
             let mut m = Memory::NEW;
             for now in [10_000, 20_000, 30_000] {
-                if m.due(now, None, Audience::Panel) {
+                if m.due(now, None, Audience::Panel, false) {
                     m.at = Some(now);
                     m.heard(claude(&exe, &dir, LONG));
                 }

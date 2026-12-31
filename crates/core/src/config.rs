@@ -1050,6 +1050,15 @@ pub struct Feeds {
     pub remember: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AskAntigravity {
+    #[default]
+    Off,
+    Manual,
+    Auto,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ai {
@@ -1058,9 +1067,13 @@ pub struct Ai {
     /// Read what the Claude app and Claude Code tell.
     pub claude: bool,
     pub codex: bool,
+    /// Read local Antigravity quota snapshots (e.g. Agy Powertools) without running `agy`.
+    pub antigravity: bool,
     /// Ask Claude Code itself, which starts it for a moment. The same for Codex.
     pub ask_claude: bool,
     pub ask_codex: bool,
+    /// Ask Antigravity CLI (`agy usage --json`): off, manual button only, or automatic polling.
+    pub ask_antigravity: AskAntigravity,
     /// Read what Orca writes down.
     pub orca: bool,
     /// Files and https addresses with numbers of one's own.
@@ -1314,8 +1327,10 @@ impl Default for Ai {
             t3: true,
             claude: true,
             codex: true,
+            antigravity: true,
             ask_claude: false,
             ask_codex: false,
+            ask_antigravity: AskAntigravity::Off,
             orca: false,
             sources: vec![],
             number: Number::Fullest,
@@ -1867,6 +1882,10 @@ mod tests {
     fn no_program_is_asked_unless_somebody_wants_it() {
         let ai = |s: &str| Config::parse(s).ai;
         assert!(!ai("[ai]\ncodex = false\n").ask_claude && !ai("").ask_codex && !ai("").orca && ai("[ai]\nask_codex = true\n").ask_codex);
+        assert!(ai("").antigravity && !ai("[ai]\nantigravity = false\n").antigravity);
+        assert_eq!(ai("").ask_antigravity, AskAntigravity::Off);
+        assert_eq!(ai("[ai]\nask_antigravity = \"manual\"\n").ask_antigravity, AskAntigravity::Manual);
+        assert_eq!(ai("[ai]\nask_antigravity = \"auto\"\n").ask_antigravity, AskAntigravity::Auto);
     }
     #[test]
     fn limits_count_down_unless_told_otherwise() {

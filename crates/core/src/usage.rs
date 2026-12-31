@@ -7,9 +7,10 @@ mod asked;
 mod money;
 mod orca;
 mod saved;
-pub use asked::{claude_report, codex_report, Report};
+pub use asked::{antigravity_report, claude_report, codex_report, Report};
 pub use money::Money;
 pub use orca::orca;
+pub use saved::{antigravity_id, antigravity_snapshot};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Window {
@@ -601,6 +602,57 @@ mod tests {
         );
         assert_eq!(p.iter().map(|p| (p.id.as_str(), p.maker.as_str(), p.seen)).collect::<Vec<_>>(), [("f#Gemini Models", "Antigravity", 7), ("f#Claude and GPT models", "Antigravity", 7)]);
         assert_eq!((&p[0].windows[..], &p[1].windows[..]), (&[win(25.0, 0, 18000), win(75.0, DAY, 7 * DAY)][..], &[win(0.0, 0, 7 * DAY)][..]));
+    }
+    #[test]
+    fn reads_antigravity_cli_report_and_epoch_zero_reset() {
+        let json = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"window":"weekly","remaining_fraction":0.95,"reset_time":"2027-01-06T06:55:53Z"},
+                {"window":"5h","remaining_fraction":0.93,"reset_time":"2026-12-31T10:23:44Z"}]},
+            {"name":"Claude and GPT models","buckets":[
+                {"window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
+                {"window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#;
+        let Report::Plans(plans) = antigravity_report(json, 123) else { panic!("expected plans") };
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].id, "antigravity:gemini-models");
+        assert_eq!(plans[0].maker, "Antigravity");
+        assert_eq!(plans[0].seen, 123);
+        assert_eq!(plans[0].windows[0].length, 5 * 3600);
+        assert_eq!(plans[0].windows[1].length, 7 * DAY);
+        assert_eq!(plans[1].id, "antigravity:claude-and-gpt-models");
+        assert_eq!(plans[1].windows[0].resets_at, 0);
+        assert_eq!(plans[1].windows[1].resets_at, 0);
+        assert_eq!(antigravity_report("", 0), Report::Nothing);
+        assert_eq!(antigravity_report("not json", 0), Report::Nothing);
+        assert_eq!(antigravity_report("{}", 0), Report::Nothing);
+    }
+    #[test]
+    fn reads_agy_powertools_snapshot_and_merges_with_cli() {
+        let snap = r#"{
+            "old": {"observedAt": 1700000000000, "groups": [{"displayName": "Gemini Models", "buckets": [{"window": "5hr", "remainingFraction": 0.1, "resetTimeMs": 1700003600000}]}]},
+            "new": {"observedAt": 1700000500000, "groups": [{"displayName": "Gemini Models", "buckets": [{"window": "session", "remainingFraction": 0.8, "resetTimeMs": 1700007200000}, {"window": "7d", "remainingFraction": 0.6, "resetTimeMs": 0}]}]}
+        }"#;
+        let from_snap = antigravity_snapshot(snap, 10);
+        assert_eq!(from_snap.len(), 1);
+        assert_eq!(from_snap[0].id, "antigravity:gemini-models");
+        assert_eq!(from_snap[0].seen, 1_700_000_500);
+        assert_eq!((from_snap[0].windows[0].used, from_snap[0].windows[0].resets_at), (20.0, 1_700_007_200));
+        assert_eq!((from_snap[0].windows[1].used, from_snap[0].windows[1].resets_at, from_snap[0].windows[1].length), (40.0, 0, 7 * DAY));
+        // Pointing "Something else" at the snapshot works too.
+        assert_eq!(own(snap, "pt", 10)[0].id, "pt#Gemini Models");
+        // Merging with CLI keeps whichever reading is newer.
+        let cli = Plan {
+            id: antigravity_id("Gemini Models"),
+            maker: "Antigravity".into(),
+            name: "Gemini Models".into(),
+            seen: 1_700_000_600,
+            windows: vec![win(15.0, 1_700_007_200, 18000)],
+            ..Default::default()
+        };
+        let merged = merge(vec![from_snap[0].clone(), cli.clone()]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].seen, 1_700_000_600);
+        assert_eq!(merged[0].windows[0].used, 15.0);
     }
     #[test]
     fn knows_moments() {
